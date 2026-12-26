@@ -25,6 +25,10 @@ def term(meaning, *quotes, unclear=""):
     return {"meaning": meaning, "quotes": list(quotes), "unclear": unclear}
 
 
+def promise(who, meaning, *quotes):
+    return {**term(meaning, *quotes), "who": who}
+
+
 def reply(**fields):
     return {"price": None, "date": None, "work": None, "conditions": [], **fields}
 
@@ -146,3 +150,34 @@ def test_objection_found_by_second_pass_marks_the_term_unclear():
     check = json.dumps({"results": [{"claim": 1, "supported": True, "objected": True}]})
     price = extract_terms(TRANSCRIPT, client=FakeClient(json.dumps(extracted), check)).price
     assert price.meaning and price.unclear
+
+
+def test_me_and_you_become_the_right_people():
+    # Speaker 1 says: "you will bring the paint, the labour is mine"
+    paint = promise("you", "Bring the paint.", "पेंट अप लाओगे")
+    labour = promise("me", "Do the labour.", "मजदूरी मेरी")
+    terms = verify(reply(conditions=[paint, labour]), TRANSCRIPT)
+    assert [c.who for c in terms.conditions] == ["0", "1"]
+    assert not any(c.unclear for c in terms.conditions)
+
+
+@pytest.mark.parametrize("who", ["unclear", None, "nonsense"])
+def test_unknown_doer_is_flagged(who):
+    paint = promise(who, "Bring the paint.", "पेंट अप लाओगे")
+    (condition,) = verify(reply(conditions=[paint]), TRANSCRIPT).conditions
+    assert condition.who == "" and condition.unclear
+
+
+@pytest.mark.parametrize("doer, who", [("you", "0"), ("me", ""), ("unclear", ""), ("none", "")])
+def test_both_passes_must_agree_on_the_doer(doer, who):
+    extracted = reply(conditions=[promise("you", "Bring the paint.", "पेंट अप लाओगे")])
+    check = json.dumps({"results": [{"claim": 1, "supported": True, "objected": False, "doer": doer}]})
+    (condition,) = extract_terms(TRANSCRIPT, client=FakeClient(json.dumps(extracted), check)).conditions
+    assert condition.who == who
+    assert bool(condition.unclear) == (who == "")
+
+
+def test_lone_advance_is_not_the_price():
+    transcript = Transcript("2000 रुपये एडवांस दूँगा", "hi-IN", ())
+    price = verify(reply(price=term("2000 as advance.", "2000 रुपये एडवांस")), transcript).price
+    assert price.meaning == "" and "advance" in price.unclear

@@ -15,6 +15,7 @@ from sarvamai.core.api_error import ApiError
 
 MODEL = "saaras:v4"
 TIMEOUT_SECONDS = 300
+# Status checks are limited to 20 a minute on the starter plan, so poll_interval stays above 3.
 
 
 class TranscriptionError(Exception):
@@ -98,7 +99,7 @@ def transcribe(
             )
             job.upload_files(file_paths=[str(audio_path)])
             job.start()
-            job.wait_until_complete(poll_interval=2, timeout=TIMEOUT_SECONDS)
+            job.wait_until_complete(poll_interval=4, timeout=TIMEOUT_SECONDS)
 
             results = job.get_file_results()
             if not results["successful"]:

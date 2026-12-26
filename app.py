@@ -7,17 +7,37 @@ import streamlit as st
 from dotenv import load_dotenv
 
 from pakkabaat.stt import TranscriptionError, transcribe
-from pakkabaat.terms import ExtractionError, extract_terms
+from pakkabaat.summary import (
+    AGREED,
+    ASK,
+    DISPUTED,
+    INCOMPLETE,
+    MISSING,
+    PHRASES,
+    Person,
+    SummaryError,
+    build_summary,
+    join_audio,
+    outcome,
+)
+from pakkabaat.terms import BOTH, ExtractionError, extract_terms
 
 load_dotenv(Path(__file__).with_name(".env"))
 
 LANGUAGES = {"हिन्दी (Hindi)": "hi-IN", "தமிழ் (Tamil)": "ta-IN", "Auto-detect": "unknown"}
+LISTENING = {code: label for label, code in LANGUAGES.items() if code in PHRASES}
 
 
 def forget() -> None:
     """Drop everything derived from a recording."""
     st.session_state.pop("result", None)
+    forget_terms()
+
+
+def forget_terms() -> None:
+    """New terms make every earlier summary and answer worthless."""
     st.session_state.pop("terms", None)
+    st.session_state.pop("summaries", None)
 
 
 def show_term(label: str, term) -> None:
@@ -42,7 +62,7 @@ st.subheader("1. Consent")
 st.markdown(
     """
 **Both people must agree before anything is recorded.**
-Your voices will be sent to Sarvam AI to be turned into text.
+Your voices will be sent to Sarvam AI to be turned into text, and the summary is read aloud by Sarvam AI.
 
 **दोनों की सहमति के बिना रिकॉर्डिंग नहीं होगी।** आपकी आवाज़ लिखित रूप में बदलने के लिए Sarvam AI को भेजी जाएगी।
 
@@ -92,7 +112,7 @@ if "result" in st.session_state:
 
     st.subheader("4. The deal")
     if st.button("Find the terms", type="primary"):
-        st.session_state.pop("terms", None)
+        forget_terms()
         try:
             with st.spinner("Reading the deal..."):
                 st.session_state["terms"] = extract_terms(transcript)
@@ -105,6 +125,85 @@ if "result" in st.session_state:
         show_term("Date", terms.date)
         show_term("Work", terms.work)
         for condition in terms.conditions:
-            show_term("Condition", condition)
+            doer = {"": "", BOTH: " (both)"}.get(condition.who, f" (Speaker {condition.who})")
+            show_term(f"Condition{doer}", condition)
         if not terms.conditions:
             st.info("No other conditions were said.")
+
+        speakers = sorted({turn.speaker for turn in transcript.turns})
+        st.subheader("5. Hear it and confirm")
+        if len(speakers) != 2:
+            st.error("Two different voices were not heard, so both people cannot confirm. Please record again.")
+            st.stop()
+
+        people = []
+        for i, (column, speaker) in enumerate(zip(st.columns(2), speakers), 1):
+            with column:
+                sample = next(turn.text for turn in transcript.turns if turn.speaker == speaker)
+                st.markdown(f"**Person {i}** (Speaker {speaker})")
+                st.text(f"Said: {sample}")
+                name = st.text_input("Name (optional)", key=f"name_{speaker}", max_chars=40)
+                spoken = transcript.language_code
+                listen = st.selectbox(
+                    "Listens in",
+                    list(LISTENING),
+                    index=list(LISTENING).index(spoken) if spoken in LISTENING else 0,
+                    format_func=LISTENING.get,
+                    key=f"language_{speaker}",
+                )
+                people.append(Person(speaker, name, listen))
+        people = tuple(people)
+
+        # A summary made for other names or languages must not be confirmed.
+        if st.session_state.get("summaries", (None,))[0] != people:
+            st.session_state.pop("summaries", None)
+
+        if st.button("Read it to both people", type="primary"):
+            st.session_state.pop("summaries", None)
+            try:
+                with st.spinner("Preparing the voices..."):
+                    made = {p.speaker: build_summary(terms, people, p, transcript.language_code) for p in people}
+                # A new number gives the answer buttons new keys, so old answers cannot carry over.
+                st.session_state["round"] = st.session_state.get("round", 0) + 1
+                st.session_state["summaries"] = (people, made)
+            except (SummaryError, TranscriptionError) as e:
+                st.error(str(e))
+
+        if "summaries" in st.session_state:
+            summaries = st.session_state["summaries"][1]
+            answers = {}
+            for column, person in zip(st.columns(2), people):
+                phrases = PHRASES[person.language]
+                items = summaries[person.speaker]
+                with column, st.container(border=True):
+                    st.markdown(f"**{LISTENING[person.language]}**")
+                    st.text(person.name or phrases["people"][people.index(person)])
+                    st.caption("Listen to everything")
+                    st.audio(join_audio(items), format="audio/wav")
+                    for item in items:
+                        st.divider()
+                        st.text(item.text)
+                        st.audio(item.audio, format="audio/wav")
+                        if item.status == ASK:
+                            choice = st.radio(
+                                phrases["question"],
+                                [True, False],
+                                index=None,
+                                format_func=lambda yes, words=phrases: words["yes" if yes else "no"],
+                                key=f"answer_{st.session_state['round']}_{person.speaker}_{item.key}",
+                                label_visibility="collapsed",
+                            )
+                            answers[person.speaker, item.key] = choice
+
+            result = outcome(summaries, answers)
+            missing = [i.key for i in summaries[people[0].speaker] if i.status == MISSING]
+            if result == AGREED:
+                st.success("🤝 Pakka! Both people said yes to every term that was read out.")
+                if missing:
+                    st.warning(f"Still never discussed: {', '.join(missing)}.")
+            elif result == DISPUTED:
+                st.error("Not agreed. Someone said no. Talk about that term and record again.")
+            elif result == INCOMPLETE:
+                st.warning("Not final yet. Some terms were not clear. Talk about them and record again.")
+            else:
+                st.info("Waiting for both people to answer every term.")

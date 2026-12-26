@@ -1,9 +1,10 @@
 """Real API check for step 2: hand-written conversations -> terms from Sarvam 105B.
 
-Run:  .venv\\Scripts\\python -m scripts.live_check_terms
+Run:  .venv\\Scripts\\python -m scripts.live_check_terms [rounds]
 """
 
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -39,6 +40,16 @@ CASES = {
         "दीवार पुताई का 5000 लगेगा।",
         "ये तो बहुत ज़्यादा है, सोचकर बताता हूँ।",
     ],
+    "Hindi, advance and ladder": [
+        "मैं 2000 रुपये एडवांस दूँगा, बाकी काम के बाद।",
+        "ठीक है, सीढ़ी मैं लाऊँगा, कमरा आप खाली कर देना।",
+        "हाँ, कर दूँगा।",
+    ],
+    "Tamil, advance and ladder": [
+        "நான் 2000 ரூபாய் அட்வான்ஸ் தரேன்.",
+        "சரி, ஏணி நான் கொண்டு வரேன், ரூம் நீங்க காலி பண்ணுங்க.",
+        "சரி, பண்றேன்.",
+    ],
     "Garbled condition": [
         "पूरे घर की पुताई 20000 में, अगले हफ्ते से।",
         "ठीक है।",
@@ -47,24 +58,31 @@ CASES = {
 }
 
 
+def report(name: str, lines: list[str], client) -> str:
+    turns = tuple(Turn(str(i % 2), line, i, i + 1) for i, line in enumerate(lines))
+    terms = extract_terms(Transcript(" ".join(lines), None, turns), client=client)
+    out = [f"\n=== {name}", *(f"  | {i % 2}: {line}" for i, line in enumerate(lines))]
+    named = [("price", terms.price), ("date", terms.date), ("work", terms.work)]
+    for label, t in named + [("condition", c) for c in terms.conditions]:
+        if t is None:
+            out.append(f"  {label}: NOT SAID")
+            continue
+        who = f"[{t.who or '?'}] " if label == "condition" else ""
+        out.append(f"  {label}: {who}{t.meaning or '(see quotes)'}  <- {list(t.quotes)}")
+        if t.unclear:
+            out.append(f"      unclear: {t.unclear}")
+    return "\n".join(out)
+
+
 def main() -> None:
     sys.stdout.reconfigure(encoding="utf-8")
     load_dotenv(Path(__file__).parent.parent / ".env")
     client = make_client()
-    for name, lines in CASES.items():
-        turns = tuple(Turn(str(i % 2), line, i, i + 1) for i, line in enumerate(lines))
-        terms = extract_terms(Transcript(" ".join(lines), None, turns), client=client)
-        print(f"\n=== {name}")
-        for i, line in enumerate(lines):
-            print(f"  | {i % 2}: {line}")
-        named = [("price", terms.price), ("date", terms.date), ("work", terms.work)]
-        for label, t in named + [("condition", c) for c in terms.conditions]:
-            if t is None:
-                print(f"  {label}: NOT SAID")
-                continue
-            print(f"  {label}: {t.meaning or '(see quotes)'}  <- {list(t.quotes)}")
-            if t.unclear:
-                print(f"      unclear: {t.unclear}")
+    rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+    jobs = [case for case in CASES.items() for _ in range(rounds)]
+    with ThreadPoolExecutor(2) as pool:
+        for text in pool.map(lambda case: report(*case, client), jobs):
+            print(text)
 
 
 if __name__ == "__main__":
