@@ -26,6 +26,7 @@ RETRY = {"max_retries": 4}
 ASK = "ask"  # read out, needs a yes or no
 REDO = "redo"  # too unclear to confirm; talk about it again
 MISSING = "missing"  # nobody mentioned it
+INFO = "info"  # read out, nothing to answer
 
 PHRASES = {
     "hi-IN": {
@@ -43,6 +44,14 @@ PHRASES = {
         "question": "क्या यह सही है?",
         "redo": "{label} साफ़ नहीं है। इस पर दोबारा बात कीजिए।",
         "missing": "{label} के बारे में कोई बात नहीं हुई।",
+        "unclear": "{label} साफ़ नहीं है।",
+        "ask_price": "इस काम के कुल कितने रुपये लगेंगे?",
+        "ask_date": "काम कब शुरू होगा, या कब तक पूरा होगा?",
+        "ask_work": "कौन सा काम करना है?",
+        "before": "पहले यह तय था। {text}",
+        "now": "अब यह होगा। {text}",
+        "added": "यह नई बात जुड़ी है।",
+        "rest": "बाकी सब पहले जैसा ही रहेगा।",
         "yes": "✅ हाँ, सही है",
         "no": "❌ नहीं, गलत है",
     },
@@ -61,6 +70,14 @@ PHRASES = {
         "question": "இது சரியா?",
         "redo": "{label} தெளிவாக இல்லை. இதைப் பற்றி மீண்டும் பேசுங்கள்.",
         "missing": "{label} பற்றி எதுவும் பேசவில்லை.",
+        "unclear": "{label} தெளிவாக இல்லை.",
+        "ask_price": "இந்த வேலைக்கு மொத்தம் எவ்வளவு ரூபாய் ஆகும்?",
+        "ask_date": "வேலை எப்போது தொடங்கும், அல்லது எப்போது முடியும்?",
+        "ask_work": "என்ன வேலை செய்ய வேண்டும்?",
+        "before": "முன்பு முடிவு செய்தது இது. {text}",
+        "now": "இனி இப்படி இருக்கும். {text}",
+        "added": "இது புதிதாக சேர்ந்தது.",
+        "rest": "மற்ற எல்லாம் முன்பு போலவே இருக்கும்.",
         "yes": "✅ ஆம், சரி",
         "no": "❌ இல்லை, தவறு",
     },
@@ -97,7 +114,7 @@ class Item:
     audio: bytes  # WAV
 
 
-def _weekdays(text: str) -> set[int]:
+def weekdays(text: str) -> set[int]:
     text = text.casefold()
     return {day for day, stems in enumerate(WEEKDAYS) if any(stem in text for stem in stems)}
 
@@ -107,7 +124,7 @@ def _same_facts(english: str, translated: str) -> bool:
     return (
         wanted <= spoken_numbers(translated)
         and numbers_in(translated) <= wanted
-        and _weekdays(english) == _weekdays(translated)
+        and weekdays(english) == weekdays(translated)
     )
 
 
@@ -124,7 +141,7 @@ def _translate(text: str, language: str, client: SarvamAI) -> str | None:
     return translated if translated and _same_facts(text, translated) else None
 
 
-def _speak(text: str, language: str, client: SarvamAI) -> bytes:
+def speak(text: str, language: str, client: SarvamAI) -> bytes:
     response = client.text_to_speech.convert(
         text=text[:2500],
         language_code=language,
@@ -147,37 +164,58 @@ def display_name(speaker: str, people: tuple[Person, ...], language: str) -> str
     raise ValueError(f"unknown speaker {speaker!r}")
 
 
-def _line(
+def describe(
     kind: str,
-    term: Term | None,
+    term: Term,
     people: tuple[Person, ...],
     language: str,
     spoken_language: str | None,
     client: SarvamAI,
-) -> tuple[str, str]:
-    """Status and sentence for one term."""
+) -> str | None:
+    """One term as a sentence, or None if it is too unclear to state as a fact."""
     phrases = PHRASES[language]
-    label = phrases[kind]
-    if term is None:
-        return MISSING, phrases["missing"].format(label=label)
     if not term.meaning or (kind == "condition" and not term.who):
-        return REDO, phrases["redo"].format(label=label)
+        return None
     translated = _translate(term.meaning, language, client)
     if translated is None:
-        return REDO, phrases["redo"].format(label=label)
+        return None
+    if kind != "condition":
+        return phrases["fact"].format(label=phrases[kind], text=translated)
+    text = phrases["promise"].format(who=display_name(term.who, people, language), text=translated)
+    if language == spoken_language:  # the listener can judge the real words too
+        # The stop after the quote keeps the voice from running it into the question.
+        quote = ", ".join(q.strip(" ।.,?!") for q in term.quotes)
+        text += " " + phrases["words"].format(quote=quote)
+    return text
 
-    if kind == "condition":
-        parts = [phrases["promise"].format(who=display_name(term.who, people, language), text=translated)]
-        if language == spoken_language:  # the listener can judge the real words too
-            # The stop after the quote keeps the voice from running it into the question.
-            quote = ", ".join(q.strip(" ।.,?!") for q in term.quotes)
-            parts.append(phrases["words"].format(quote=quote))
-    else:
-        parts = [phrases["fact"].format(label=label, text=translated)]
+
+def _line(kind, term, people, language, spoken_language, client) -> tuple[str, str]:
+    """Status and sentence for one term."""
+    phrases = PHRASES[language]
+    if term is None:
+        return MISSING, phrases["missing"].format(label=phrases[kind])
+    text = describe(kind, term, people, language, spoken_language, client)
+    if text is None:
+        return REDO, phrases["redo"].format(label=phrases[kind])
     if term.unclear:
-        parts.append(phrases["not_agreed"])
-    parts.append(phrases["question"])
-    return ASK, " ".join(parts)
+        text += " " + phrases["not_agreed"]
+    return ASK, f"{text} {phrases['question']}"
+
+
+def open_questions(terms: Terms) -> tuple[str, ...]:
+    """Price, date or work that nobody said, or that could not be understood."""
+    return tuple(name for name in FIELDS if not getattr(terms, name) or not getattr(terms, name).meaning)
+
+
+def build_question(field: str, terms: Terms, language: str, *, client: SarvamAI | None = None) -> Item:
+    """Step 5: ask aloud for a missing term. It only asks; it never suggests an answer."""
+    phrases = PHRASES[language]
+    opening = phrases["unclear" if getattr(terms, field) else "missing"].format(label=phrases[field])
+    text = f"{opening} {phrases[f'ask_{field}']}"
+    try:
+        return Item(field, INFO, text, speak(text, language, client or make_client()))
+    except ApiError as e:
+        raise SummaryError(_api_error_message(e)) from e
 
 
 def build_summary(
@@ -196,7 +234,7 @@ def build_summary(
     def make(row) -> Item:
         key, kind, term = row
         status, text = _line(kind, term, people, listener.language, spoken_language, client)
-        return Item(key, status, text, _speak(text, listener.language, client))
+        return Item(key, status, text, speak(text, listener.language, client))
 
     try:
         with ThreadPoolExecutor(3) as pool:

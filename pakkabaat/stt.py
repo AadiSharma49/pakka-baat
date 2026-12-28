@@ -4,6 +4,7 @@ Batch rather than REST because REST stops at 30 seconds and cannot tell
 speakers apart. A deal is usually longer and always has two people.
 """
 
+import io
 import json
 import os
 import tempfile
@@ -113,3 +114,27 @@ def transcribe(
             raise TranscriptionError(_api_error_message(e)) from e
         except TimeoutError as e:
             raise TranscriptionError("Transcription took too long. Please try again.") from e
+
+
+def transcribe_answer(
+    audio: bytes, speaker: str, language_code: str | None, *, client: SarvamAI | None = None
+) -> Transcript:
+    """A short answer from one known person. Uses the REST API: instant, but at most 30 seconds."""
+    if not audio:
+        raise TranscriptionError("The recording is empty. Please record again.")
+    client = client or make_client()
+    try:
+        response = client.speech_to_text.transcribe(
+            file=("answer.wav", io.BytesIO(audio), "audio/wav"),
+            model=MODEL,
+            mode="transcribe",
+            language_code=language_code or "unknown",
+        )
+    except ApiError as e:
+        if e.status_code == 400 and "30 seconds" in str(e.body):
+            raise TranscriptionError("Please keep the answer under 30 seconds.") from e
+        raise TranscriptionError(_api_error_message(e)) from e
+    text = (response.transcript or "").strip()
+    if not text:
+        raise TranscriptionError("No speech was heard in the recording. Please record again.")
+    return Transcript(text, response.language_code, (Turn(speaker, text, 0.0, 0.0),))
